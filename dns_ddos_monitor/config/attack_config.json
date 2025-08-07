@@ -1,0 +1,42 @@
+{
+  "target_ip": "192.168.85.130",
+  "target_port": 53,
+  "query_per_minute": 2000,
+  "spoofed_ip_range": {
+    "start": 100,
+    "end": 200
+  },
+  "attack_types": {
+    "dns_flood": {
+      "enabled": true,
+      "domains": ["example.com", "test.com", "random.org"],
+      "query_types": ["A", "AAAA", "MX", "NS"]
+    },
+    "nxdomain_attack": {
+      "enabled": true,
+      "random_subdomains": true,
+      "base_domains": ["nonexistent.com", "fake.org", "notreal.net"]
+    },
+    "amplification_attack": {
+      "enabled": true,
+      "query_types": ["ANY", "TXT", "DNSKEY"],
+      "targets": ["example.com", "google.com", "cloudflare.com"]
+    },
+    "dga_simulation": {
+      "enabled": true,
+      "algorithms": ["conficker", "cryptolocker", "random"],
+      "domain_count": 100
+    }
+  },
+  "timing": {
+    "burst_mode": false,
+    "interval_seconds": 0.1,
+    "duration_minutes": 10
+  },
+  "source_ips": {
+    "use_spoofing": true,
+    "base_ip": "192.168.85.",
+    "range_start": 100,
+    "range_end": 200
+  }
+}
