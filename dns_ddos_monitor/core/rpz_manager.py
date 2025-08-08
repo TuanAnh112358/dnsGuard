@@ -1,0 +1,541 @@
+#!/usr/bin/env python3
+"""
+RPZ (Response Policy Zone) Manager Module
+Quản lý DNS Response Policy Zone để chặn domains độc hại
+"""
+
+import os
+import shutil
+import subprocess
+import json
+import time
+from datetime import datetime, timedelta
+from typing import List, Dict, Set, Optional, Tuple
+import logging
+import re
+
+class RPZEntry:
+    """Đại diện cho một RPZ entry"""
+    
+    def __init__(self, domain: str, action: str = "CNAME .", reason: str = "", 
+                 ttl: int = 300, added_by: str = "system"):
+        self.domain = domain.lower().rstrip('.')
+        self.action = action
+        self.reason = reason
+        self.ttl = ttl
+        self.added_by = added_by
+        self.created_at = datetime.now()
+        self.entry_id = f"{self.domain}_{int(time.time())}"
+    
+    def to_bind_record(self) -> str:
+        """Chuyển đổi thành BIND RPZ record format"""
+        return f"{self.domain}  {self.ttl}  IN  {self.action}"
+    
+    def to_dict(self) -> Dict:
+        """Chuyển đổi thành dictionary"""
+        return {
+            'entry_id': self.entry_id,
+            'domain': self.domain,
+            'action': self.action,
+            'reason': self.reason,
+            'ttl': self.ttl,
+            'added_by': self.added_by,
+            'created_at': self.created_at.isoformat()
+        }
+
+class RPZManager:
+    """Manager để quản lý RPZ zones và domains"""
+    
+    def __init__(self, config: Dict):
+        self.config = config
+        self.rpz_file = config.get('rpz_file', '/etc/bind/db.rpz')
+        self.rpz_backup_dir = config.get('rpz_backup_dir', 'data/rpz_backups')
+        self.rpz_zone_name = config.get('rpz_zone_name', 'rpz.local')
+        self.bind_reload_cmd = config.get('bind_reload_cmd', 'systemctl reload bind9')
+        
+        # Tracking
+        self.blocked_domains = {}  # domain -> RPZEntry
+        self.metadata_file = config.get('rpz_metadata_file', 'data/rpz_metadata.json')
+        
+        # Logging
+        logging.basicConfig(level=logging.INFO)
+        self.logger = logging.getLogger(__name__)
+        
+        # Initialize
+        self._load_metadata()
+        self._ensure_backup_dir()
+    
+    def _ensure_backup_dir(self):
+        """Tạo thư mục backup nếu chưa có"""
+        os.makedirs(self.rpz_backup_dir, exist_ok=True)
+        os.makedirs(os.path.dirname(self.metadata_file), exist_ok=True)
+    
+    def _load_metadata(self):
+        """Tải metadata của các domains đã block"""
+        try:
+            if os.path.exists(self.metadata_file):
+                with open(self.metadata_file, 'r') as f:
+                    data = json.load(f)
+                
+                for entry_data in data.get('entries', []):
+                    entry = RPZEntry(
+                        domain=entry_data['domain'],
+                        action=entry_data.get('action', 'CNAME .'),
+                        reason=entry_data.get('reason', ''),
+                        ttl=entry_data.get('ttl', 300),
+                        added_by=entry_data.get('added_by', 'system')
+                    )
+                    entry.created_at = datetime.fromisoformat(entry_data['created_at'])
+                    entry.entry_id = entry_data['entry_id']
+                    
+                    self.blocked_domains[entry.domain] = entry
+                
+                self.logger.info(f"Đã tải {len(self.blocked_domains)} RPZ entries từ metadata")
+        
+        except Exception as e:
+            self.logger.error(f"Lỗi tải RPZ metadata: {e}")
+    
+    def _save_metadata(self):
+        """Lưu metadata"""
+        try:
+            data = {
+                'updated_at': datetime.now().isoformat(),
+                'zone_name': self.rpz_zone_name,
+                'total_entries': len(self.blocked_domains),
+                'entries': [entry.to_dict() for entry in self.blocked_domains.values()]
+            }
+            
+            with open(self.metadata_file, 'w') as f:
+                json.dump(data, f, indent=2)
+        
+        except Exception as e:
+            self.logger.error(f"Lỗi lưu RPZ metadata: {e}")
+    
+    def _backup_rpz_file(self) -> str:
+        """Backup RPZ file hiện tại"""
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup_file = os.path.join(self.rpz_backup_dir, f"db.rpz.backup.{timestamp}")
+        
+        try:
+            if os.path.exists(self.rpz_file):
+                shutil.copy2(self.rpz_file, backup_file)
+                self.logger.info(f"Đã backup RPZ file vào {backup_file}")
+                return backup_file
+            else:
+                self.logger.warning(f"RPZ file {self.rpz_file} không tồn tại")
+                return ""
+        
+        except Exception as e:
+            self.logger.error(f"Lỗi backup RPZ file: {e}")
+            return ""
+    
+    def _generate_rpz_header(self) -> List[str]:
+        """Tạo header cho RPZ zone file"""
+        serial = int(time.time())
+        
+        header = [
+            f"; RPZ Zone File - Generated by DNS DDoS Monitor",
+            f"; Last updated: {datetime.now().isoformat()}",
+            f"; Total blocked domains: {len(self.blocked_domains)}",
+            "",
+            f"$TTL 300",
+            f"@  IN  SOA  {self.rpz_zone_name}. admin.{self.rpz_zone_name}. (",
+            f"    {serial}  ; Serial",
+            f"    3600       ; Refresh",
+            f"    1800       ; Retry",
+            f"    604800     ; Expire",
+            f"    300 )      ; Minimum TTL",
+            "",
+            f"@  IN  NS   {self.rpz_zone_name}.",
+            "",
+            "; Blocked domains start here",
+            ""
+        ]
+        
+        return header
+    
+    def _write_rpz_file(self) -> bool:
+        """Viết RPZ file mới"""
+        try:
+            # Backup file hiện tại
+            self._backup_rpz_file()
+            
+            # Tạo file mới
+            with open(self.rpz_file, 'w') as f:
+                # Write header
+                header = self._generate_rpz_header()
+                for line in header:
+                    f.write(line + '\n')
+                
+                # Write blocked domains
+                for entry in sorted(self.blocked_domains.values(), key=lambda x: x.domain):
+                    f.write(f"{entry.to_bind_record()}  ; {entry.reason}\n")
+                
+                # Write footer
+                f.write(f"\n; End of RPZ zone file\n")
+            
+            self.logger.info(f"Đã viết RPZ file với {len(self.blocked_domains)} domains")
+            return True
+        
+        except Exception as e:
+            self.logger.error(f"Lỗi viết RPZ file: {e}")
+            return False
+    
+    def _reload_bind(self) -> bool:
+        """Reload BIND để áp dụng thay đổi"""
+        try:
+            result = subprocess.run(self.bind_reload_cmd.split(), 
+                                  capture_output=True, text=True, check=True)
+            self.logger.info("Đã reload BIND thành công")
+            return True
+        
+        except subprocess.CalledProcessError as e:
+            self.logger.error(f"Lỗi reload BIND: {e}")
+            self.logger.error(f"Stderr: {e.stderr}")
+            return False
+    
+    def block_domain(self, domain: str, reason: str = "", action: str = "CNAME .", 
+                    ttl: int = 300, added_by: str = "system") -> bool:
+        """Chặn một domain"""
+        
+        domain = domain.lower().rstrip('.')
+        
+        # Validate domain
+        if not self._is_valid_domain(domain):
+            self.logger.error(f"Domain không hợp lệ: {domain}")
+            return False
+        
+        # Kiểm tra đã bị chặn chưa
+        if domain in self.blocked_domains:
+            self.logger.info(f"Domain {domain} đã bị chặn từ trước")
+            return True
+        
+        try:
+            # Tạo RPZ entry
+            entry = RPZEntry(domain=domain, action=action, reason=reason, 
+                           ttl=ttl, added_by=added_by)
+            
+            # Thêm vào danh sách
+            self.blocked_domains[domain] = entry
+            
+            # Cập nhật RPZ file
+            if self._write_rpz_file():
+                # Reload BIND
+                if self._reload_bind():
+                    # Lưu metadata
+                    self._save_metadata()
+                    self.logger.info(f"Đã chặn domain {domain} - Lý do: {reason}")
+                    return True
+                else:
+                    # Rollback nếu reload thất bại
+                    del self.blocked_domains[domain]
+                    self.logger.error(f"Rollback domain {domain} do lỗi reload BIND")
+                    return False
+            else:
+                # Rollback nếu write file thất bại
+                del self.blocked_domains[domain]
+                return False
+        
+        except Exception as e:
+            self.logger.error(f"Lỗi chặn domain {domain}: {e}")
+            return False
+    
+    def unblock_domain(self, domain: str) -> bool:
+        """Bỏ chặn một domain"""
+        
+        domain = domain.lower().rstrip('.')
+        
+        if domain not in self.blocked_domains:
+            self.logger.warning(f"Domain {domain} không bị chặn")
+            return False
+        
+        try:
+            # Xóa khỏi danh sách
+            del self.blocked_domains[domain]
+            
+            # Cập nhật RPZ file
+            if self._write_rpz_file():
+                # Reload BIND
+                if self._reload_bind():
+                    # Lưu metadata
+                    self._save_metadata()
+                    self.logger.info(f"Đã bỏ chặn domain {domain}")
+                    return True
+                else:
+                    self.logger.error(f"Lỗi reload BIND khi bỏ chặn {domain}")
+                    return False
+            else:
+                return False
+        
+        except Exception as e:
+            self.logger.error(f"Lỗi bỏ chặn domain {domain}: {e}")
+            return False
+    
+    def block_domains_batch(self, domains: List[str], reason: str = "", 
+                           added_by: str = "system") -> Dict[str, bool]:
+        """Chặn nhiều domains cùng lúc"""
+        
+        results = {}
+        valid_domains = []
+        
+        # Validate tất cả domains trước
+        for domain in domains:
+            domain = domain.lower().rstrip('.')
+            if self._is_valid_domain(domain):
+                if domain not in self.blocked_domains:
+                    valid_domains.append(domain)
+                    results[domain] = True
+                else:
+                    results[domain] = True  # Đã bị chặn rồi
+            else:
+                results[domain] = False
+        
+        if not valid_domains:
+            return results
+        
+        try:
+            # Thêm tất cả domains
+            for domain in valid_domains:
+                entry = RPZEntry(domain=domain, reason=reason, added_by=added_by)
+                self.blocked_domains[domain] = entry
+            
+            # Cập nhật RPZ file một lần
+            if self._write_rpz_file():
+                if self._reload_bind():
+                    self._save_metadata()
+                    self.logger.info(f"Đã chặn {len(valid_domains)} domains batch")
+                else:
+                    # Rollback tất cả
+                    for domain in valid_domains:
+                        if domain in self.blocked_domains:
+                            del self.blocked_domains[domain]
+                        results[domain] = False
+            else:
+                # Rollback tất cả
+                for domain in valid_domains:
+                    if domain in self.blocked_domains:
+                        del self.blocked_domains[domain]
+                    results[domain] = False
+        
+        except Exception as e:
+            self.logger.error(f"Lỗi chặn domains batch: {e}")
+            for domain in valid_domains:
+                results[domain] = False
+        
+        return results
+    
+    def import_blocklist(self, blocklist_file: str, reason: str = "Imported blocklist") -> int:
+        """Import blocklist từ file"""
+        
+        if not os.path.exists(blocklist_file):
+            self.logger.error(f"Blocklist file không tồn tại: {blocklist_file}")
+            return 0
+        
+        domains = []
+        
+        try:
+            with open(blocklist_file, 'r') as f:
+                for line in f:
+                    line = line.strip()
+                    if line and not line.startswith('#'):
+                        # Xử lý các format khác nhau
+                        if line.startswith('0.0.0.0 '):
+                            domain = line.split(' ', 1)[1]
+                        elif line.startswith('127.0.0.1 '):
+                            domain = line.split(' ', 1)[1]
+                        else:
+                            domain = line
+                        
+                        domain = domain.strip().lower()
+                        if self._is_valid_domain(domain):
+                            domains.append(domain)
+            
+            # Batch block
+            results = self.block_domains_batch(domains, reason, "import")
+            success_count = sum(1 for success in results.values() if success)
+            
+            self.logger.info(f"Đã import {success_count}/{len(domains)} domains từ {blocklist_file}")
+            return success_count
+        
+        except Exception as e:
+            self.logger.error(f"Lỗi import blocklist: {e}")
+            return 0
+    
+    def get_blocked_domains(self) -> List[Dict]:
+        """Lấy danh sách domains bị chặn"""
+        return [entry.to_dict() for entry in self.blocked_domains.values()]
+    
+    def search_blocked_domains(self, pattern: str) -> List[Dict]:
+        """Tìm kiếm domains bị chặn theo pattern"""
+        results = []
+        
+        try:
+            regex = re.compile(pattern, re.IGNORECASE)
+            for entry in self.blocked_domains.values():
+                if regex.search(entry.domain) or regex.search(entry.reason):
+                    results.append(entry.to_dict())
+        
+        except re.error as e:
+            self.logger.error(f"Regex pattern không hợp lệ: {e}")
+        
+        return results
+    
+    def get_rpz_stats(self) -> Dict:
+        """Lấy thống kê RPZ"""
+        
+        stats = {
+            'total_blocked': len(self.blocked_domains),
+            'by_reason': {},
+            'by_added_by': {},
+            'recent_additions': [],
+            'file_info': {}
+        }
+        
+        # Group by reason and added_by
+        recent_cutoff = datetime.now() - timedelta(hours=24)
+        
+        for entry in self.blocked_domains.values():
+            reason = entry.reason or 'Unknown'
+            stats['by_reason'][reason] = stats['by_reason'].get(reason, 0) + 1
+            stats['by_added_by'][entry.added_by] = stats['by_added_by'].get(entry.added_by, 0) + 1
+            
+            if entry.created_at >= recent_cutoff:
+                stats['recent_additions'].append(entry.to_dict())
+        
+        # Sort recent additions
+        stats['recent_additions'].sort(key=lambda x: x['created_at'], reverse=True)
+        stats['recent_additions'] = stats['recent_additions'][:20]
+        
+        # File info
+        try:
+            if os.path.exists(self.rpz_file):
+                stat_info = os.stat(self.rpz_file)
+                stats['file_info'] = {
+                    'size_bytes': stat_info.st_size,
+                    'modified_time': datetime.fromtimestamp(stat_info.st_mtime).isoformat(),
+                    'readable': os.access(self.rpz_file, os.R_OK),
+                    'writable': os.access(self.rpz_file, os.W_OK)
+                }
+        except Exception as e:
+            stats['file_info']['error'] = str(e)
+        
+        return stats
+    
+    def cleanup_old_backups(self, keep_days: int = 7) -> int:
+        """Xóa các backup cũ"""
+        
+        if not os.path.exists(self.rpz_backup_dir):
+            return 0
+        
+        cutoff_time = time.time() - (keep_days * 24 * 3600)
+        cleaned_count = 0
+        
+        try:
+            for filename in os.listdir(self.rpz_backup_dir):
+                if filename.startswith('db.rpz.backup.'):
+                    filepath = os.path.join(self.rpz_backup_dir, filename)
+                    if os.path.getmtime(filepath) < cutoff_time:
+                        os.remove(filepath)
+                        cleaned_count += 1
+            
+            if cleaned_count > 0:
+                self.logger.info(f"Đã xóa {cleaned_count} backup files cũ")
+        
+        except Exception as e:
+            self.logger.error(f"Lỗi cleanup backups: {e}")
+        
+        return cleaned_count
+    
+    def validate_rpz_file(self) -> Tuple[bool, List[str]]:
+        """Validate RPZ file syntax"""
+        
+        errors = []
+        
+        if not os.path.exists(self.rpz_file):
+            errors.append(f"RPZ file không tồn tại: {self.rpz_file}")
+            return False, errors
+        
+        try:
+            # Sử dụng named-checkzone để validate
+            result = subprocess.run(['named-checkzone', self.rpz_zone_name, self.rpz_file], 
+                                  capture_output=True, text=True)
+            
+            if result.returncode != 0:
+                errors.append(f"named-checkzone failed: {result.stderr}")
+                return False, errors
+            else:
+                return True, []
+        
+        except FileNotFoundError:
+            # Fallback validation nếu named-checkzone không có
+            try:
+                with open(self.rpz_file, 'r') as f:
+                    line_num = 0
+                    for line in f:
+                        line_num += 1
+                        line = line.strip()
+                        if line and not line.startswith(';') and not line.startswith('$'):
+                            # Basic syntax check
+                            if 'IN' not in line:
+                                errors.append(f"Line {line_num}: Missing 'IN' keyword")
+                
+                return len(errors) == 0, errors
+            
+            except Exception as e:
+                errors.append(f"Lỗi đọc file: {e}")
+                return False, errors
+    
+    def _is_valid_domain(self, domain: str) -> bool:
+        """Kiểm tra domain hợp lệ"""
+        if not domain or len(domain) > 253:
+            return False
+        
+        # Basic regex check
+        pattern = re.compile(r'^[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)*$')
+        return bool(pattern.match(domain))
+
+# Test function
+if __name__ == "__main__":
+    # Test configuration
+    config = {
+        'rpz_file': 'data/test_db.rpz',
+        'rpz_backup_dir': 'data/test_rpz_backups',
+        'rpz_zone_name': 'test.rpz.local',
+        'bind_reload_cmd': 'echo "Mock BIND reload"',  # Mock command
+        'rpz_metadata_file': 'data/test_rpz_metadata.json'
+    }
+    
+    manager = RPZManager(config)
+    
+    # Test block domain
+    print("Testing RPZ Manager:")
+    
+    test_domains = ['malicious1.com', 'badsite.tk', 'phishing.ml']
+    
+    for domain in test_domains:
+        result = manager.block_domain(domain, f"Test blocking {domain}", added_by="test")
+        print(f"Block {domain}: {result}")
+    
+    # Test batch block
+    batch_domains = ['evil1.com', 'evil2.com', 'evil3.com']
+    batch_results = manager.block_domains_batch(batch_domains, "Batch test", "test")
+    print(f"Batch block results: {batch_results}")
+    
+    # Stats
+    stats = manager.get_rpz_stats()
+    print(f"RPZ Stats: {stats['total_blocked']} blocked domains")
+    print(f"By reason: {stats['by_reason']}")
+    
+    # Search
+    search_results = manager.search_blocked_domains("evil")
+    print(f"Search 'evil': {len(search_results)} results")
+    
+    # Validate
+    is_valid, errors = manager.validate_rpz_file()
+    print(f"RPZ file valid: {is_valid}")
+    if errors:
+        print(f"Errors: {errors}")
+    
+    # Cleanup
+    cleaned = manager.cleanup_old_backups(0)  # Clean all for test
+    print(f"Cleaned {cleaned} old backups")

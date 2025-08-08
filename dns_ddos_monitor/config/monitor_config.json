@@ -1,0 +1,34 @@
+{
+  "log_file": "data/query.log",
+  "thresholds": {
+    "query_count": 200,
+    "time_window_minutes": 5
+  },
+  "whitelist_ips": ["127.0.0.1", "::1"],
+  "alert_email": "admin@example.com",
+  "blocked_ip_log": "data/blocked_ips.txt",
+  "alerts_log": "data/alerts_log.json",
+  "use_dga_detection": true,
+  "use_rpz_filtering": true,
+  "rpz_file": "/etc/bind/db.rpz",
+  "rate_limit": {
+    "enabled": true,
+    "rps": 5,
+    "window": 5
+  },
+  "dns_server": {
+    "ip": "192.168.85.130",
+    "port": 53
+  },
+  "detection_rules": {
+    "amplification_queries": ["ANY", "TXT", "DNSKEY", "RRSIG"],
+    "suspicious_tlds": [".tk", ".ml", ".ga", ".cf"],
+    "nxdomain_threshold": 50,
+    "query_length_threshold": 50
+  },
+  "email_settings": {
+    "smtp_server": "localhost",
+    "smtp_port": 25,
+    "sender": "dns-monitor@example.com"
+  }
+}
